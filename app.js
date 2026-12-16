@@ -1,0 +1,536 @@
+'use strict';
+
+/* ================================================================ 配置 */
+
+const BROKER = 'wss://broker.emqx.io:8084/mqtt';
+const ICE = [
+  { urls: 'stun:stun.miwifi.com:3478' },
+  { urls: 'stun:stun.chat.bilibili.com:3478' },
+  { urls: 'stun:stun.hitv.com:3478' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
+];
+
+const MODES = {
+  latency: { chunk: 16 * 1024, highWater: 128 * 1024, hint: '小块立即发，交互响应优先' },
+  // SCTP 单消息上限 65536，减去 9 字节协议头
+  throughput: { chunk: 65504, highWater: 8 * 1024 * 1024, hint: '大块灌满通道，吞吐优先' },
+};
+
+/* ================================================================ 工具 */
+
+const $ = (s, r = document) => r.querySelector(s);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function fmtBytes(n) {
+  if (!Number.isFinite(n)) return '--';
+  const u = ['B', 'KB', 'MB', 'GB'];
+  let v = n;
+  let i = 0;
+  while (v >= 1024 && i < u.length - 1) {
+    v /= 1024;
+    i += 1;
+  }
+  return (i === 0 || v >= 100 ? v.toFixed(0) : v.toFixed(1)) + ' ' + u[i];
+}
+
+function fmtDur(s) {
+  if (!Number.isFinite(s) || s < 0) return '--';
+  if (s < 60) return Math.ceil(s) + ' 秒';
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m} 分 ${Math.round(s % 60)} 秒`;
+  return `${Math.floor(m / 60)} 时 ${m % 60} 分`;
+}
+
+function toast(msg, err) {
+  const el = document.createElement('div');
+  el.className = 'toast' + (err ? ' err' : '');
+  el.textContent = msg;
+  $('#toasts').appendChild(el);
+  setTimeout(() => {
+    el.style.transition = 'opacity .25s';
+    el.style.opacity = '0';
+    setTimeout(() => el.remove(), 260);
+  }, err ? 4000 : 2400);
+}
+
+/* ================================================================ 状态 */
+
+const state = {
+  room: '',
+  topic: '',
+  client: null,
+  pc: null,
+  dc: null,
+  files: [],
+  mode: 'throughput',
+  connType: '',
+  bytesThisSec: 0,
+  lastTick: performance.now(),
+  speed: 0,
+  activeTransfers: new Map(),
+  transferSeq: 0,
+};
+
+const outTransfers = new Map(); // 下载中（电脑→手机）
+const inTransfers = new Map(); // 上传中（手机→电脑）
+
+/* ================================================================ 连接 */
+
+function randId() {
+  return Math.random().toString(16).slice(2, 10);
+}
+
+function publish(obj) {
+  if (!state.client) return;
+  state.client.publish(state.topic, JSON.stringify({ from: 'phone', room: state.room, ...obj }), { qos: 0 });
+}
+
+function setDot(cls, text) {
+  $('#dot').className = 'dot ' + cls;
+  $('#sub').textContent = text;
+}
+
+async function connect() {
+  const room = ($('#room').value || '').trim().toUpperCase();
+  if (room.length < 4) {
+    toast('房间码至少 4 位', true);
+    return;
+  }
+  state.room = room;
+  state.topic = `lanpunch/v2/${room}/signal`;
+  $('#connectBtn').disabled = true;
+  $('#connectBtn').textContent = '连接中…';
+  setDot('wait', '正在连接信令…');
+
+  try {
+    await connectMqtt();
+    await startPeer();
+  } catch (e) {
+    toast('连接失败: ' + e.message, true);
+    $('#connectBtn').disabled = false;
+    $('#connectBtn').textContent = '连接';
+    setDot('bad', '连接失败');
+  }
+}
+
+function connectMqtt() {
+  return new Promise((resolve, reject) => {
+    const client = mqtt.connect(BROKER, {
+      clientId: `lanpunch_ph_${randId()}`,
+      connectTimeout: 12000,
+      reconnectPeriod: 0,
+      clean: true,
+    });
+    state.client = client;
+
+    const timer = setTimeout(() => reject(new Error('信令服务器连接超时（公共 MQTT 可能被墙）')), 15000);
+
+    client.on('connect', () => {
+      clearTimeout(timer);
+      client.subscribe(state.topic, { qos: 0 }, () => resolve());
+    });
+    client.on('error', (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
+    client.on('message', onSignal);
+  });
+}
+
+async function startPeer() {
+  if (state.pc) {
+    try {
+      state.pc.close();
+    } catch {
+      /* 忽略 */
+    }
+  }
+  const pc = new RTCPeerConnection({ iceServers: ICE });
+  state.pc = pc;
+
+  pc.onicecandidate = (e) => {
+    if (e.candidate && e.candidate.candidate) publish({ t: 'ice', c: e.candidate.toJSON() });
+  };
+  pc.onconnectionstatechange = () => {
+    const s = pc.connectionState;
+    if (s === 'connected') {
+      checkConnType();
+    } else if (s === 'failed') {
+      setDot('bad', '连接失败，可能双方都是对称 NAT');
+    } else if (s === 'disconnected') {
+      setDot('wait', '连接中断，试图恢复…');
+    }
+  };
+
+  const dc = pc.createDataChannel('data', { ordered: true });
+  state.dc = dc;
+  setupChannel(dc);
+
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  publish({ t: 'offer', sdp: pc.localDescription.sdp });
+  setDot('wait', '已发起连接，等待电脑端…');
+}
+
+function onSignal(_topic, payload) {
+  let msg;
+  try {
+    msg = JSON.parse(payload.toString());
+  } catch {
+    return;
+  }
+  if (msg.from === 'phone') return;
+
+  (async () => {
+    try {
+      if (msg.t === 'answer') {
+        await state.pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
+      } else if (msg.t === 'ice') {
+        await state.pc.addIceCandidate(msg.c);
+      } else if (msg.t === 'online') {
+        // 电脑端在线，可以发 offer 了（重复发一次无妨）
+      }
+    } catch (e) {
+      console.warn('信令处理失败', e);
+    }
+  })();
+}
+
+async function checkConnType() {
+  try {
+    const stats = await state.pc.getStats();
+    let pair = null;
+    const cands = new Map();
+    stats.forEach((r) => {
+      if (r.type === 'local-candidate' || r.type === 'remote-candidate') cands.set(r.id, r);
+      if (r.type === 'candidate-pair' && r.state === 'succeeded') pair = r;
+    });
+    let type = '直连';
+    if (pair) {
+      const local = cands.get(pair.localCandidateId);
+      if (local && local.candidateType === 'relay') type = '中继';
+    }
+    state.connType = type;
+    $('#connBadge').textContent = type === '中继' ? '中继连接' : 'P2P 直连';
+    $('#connBadge').className = 'badge ' + (type === '中继' ? 'relay' : 'ok');
+  } catch {
+    $('#connBadge').textContent = '已连接';
+  }
+}
+
+/* ================================================================ 数据通道 */
+
+function setupChannel(dc) {
+  dc.binaryType = 'arraybuffer';
+
+  dc.onopen = () => {
+    setDot('ok', '已连接');
+    $('#connectPanel').hidden = true;
+    $('#mainPanel').hidden = false;
+    sendCtrl({ t: 'list' });
+  };
+  dc.onclose = () => {
+    setDot('wait', '连接已断开');
+  };
+  dc.onerror = (e) => {
+    console.warn('dc error', e);
+  };
+  dc.onmessage = (e) => {
+    if (typeof e.data === 'string') {
+      onControl(e.data);
+    } else {
+      onBinary(e.data);
+    }
+  };
+}
+
+function sendCtrl(obj) {
+  if (!state.dc || state.dc.readyState !== 'open') return;
+  try {
+    state.dc.send(JSON.stringify(obj));
+  } catch {
+    /* 忽略 */
+  }
+}
+
+async function sendBinary(buf, highWater) {
+  while (state.dc && state.dc.bufferedAmount > highWater) {
+    await sleep(4);
+  }
+  if (!state.dc || state.dc.readyState !== 'open') throw new Error('通道已关闭');
+  state.dc.send(buf);
+}
+
+function onControl(raw) {
+  let msg;
+  try {
+    msg = JSON.parse(raw);
+  } catch {
+    return;
+  }
+
+  if (msg.t === 'files') {
+    state.files = msg.list || [];
+    renderFiles();
+    return;
+  }
+  if (msg.t === 'ready') {
+    return;
+  }
+  if (msg.t === 'start') {
+    // 电脑开始发文件
+    const t = outTransfers.get(msg.id);
+    if (t) {
+      t.size = msg.size;
+      t.startedAt = performance.now();
+      t.status = 'running';
+      updateProgressUI();
+    }
+    return;
+  }
+  if (msg.t === 'done') {
+    finishDownload(msg.id);
+    return;
+  }
+  if (msg.t === 'accept') {
+    const file = inTransfers.get(msg.id);
+    if (file) {
+      file.serverName = msg.name;
+      file.status = 'running';
+      sendFileData(msg.id, file.file).catch((e) => toast('上传失败: ' + e.message, true));
+    }
+    return;
+  }
+  if (msg.t === 'saved') {
+    const t = inTransfers.get(msg.id);
+    if (t) {
+      inTransfers.delete(msg.id);
+      toast(`「${msg.name}」已存到电脑`);
+      sendCtrl({ t: 'list' });
+    }
+    return;
+  }
+  if (msg.t === 'error') {
+    toast(msg.message || '电脑端报错', true);
+    outTransfers.delete(msg.id);
+    inTransfers.delete(msg.id);
+    updateProgressUI();
+  }
+}
+
+function onBinary(data) {
+  const view = new DataView(data);
+  if (view.byteLength < 9) return;
+  const type = view.getUint8(0);
+  if (type !== 1) return;
+  const id = view.getUint32(1);
+  const payload = new Uint8Array(data, 9);
+
+  const t = outTransfers.get(id);
+  if (!t) return;
+  t.chunks.push(payload);
+  t.received += payload.length;
+  state.bytesThisSec += payload.length;
+  t.status = 'running';
+}
+
+/* ================================================================ 下载（电脑 → 手机） */
+
+function startDownload(name) {
+  const id = (++state.transferSeq) >>> 0;
+  const rec = {
+    id,
+    name,
+    chunks: [],
+    received: 0,
+    size: 0,
+    status: 'waiting',
+    startedAt: performance.now(),
+  };
+  outTransfers.set(id, rec);
+  sendCtrl({ t: 'get', id, name, mode: state.mode });
+  updateProgressUI();
+  toast('开始下载…');
+}
+
+function finishDownload(id) {
+  const t = outTransfers.get(id);
+  if (!t) return;
+  outTransfers.delete(id);
+  const secs = (performance.now() - t.startedAt) / 1000;
+  const blob = new Blob(t.chunks, { type: 'application/octet-stream' });
+  t.chunks = null;
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = t.name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+  toast(`「${t.name}」已下载，${(blob.size / 1048576 / Math.max(secs, 0.001)).toFixed(1)} MB/s`);
+  updateProgressUI();
+}
+
+/* ================================================================ 上传（手机 → 电脑） */
+
+function startUpload(file) {
+  const id = (++state.transferSeq) >>> 0;
+  inTransfers.set(id, { id, file, name: file.name, size: file.size, sent: 0, status: 'waiting' });
+  sendCtrl({ t: 'put', id, name: file.name, size: file.size, mode: state.mode });
+  updateProgressUI();
+}
+
+async function sendFileData(id, file) {
+  const mode = MODES[state.mode];
+  const rec = inTransfers.get(id);
+  let offset = 0;
+  let seq = 0;
+  const header = new Uint8Array(9);
+  const view = new DataView(header.buffer);
+  view.setUint8(0, 1);
+  view.setUint32(1, id);
+  const startedAt = performance.now();
+
+  try {
+    while (offset < file.size) {
+      const end = Math.min(file.size, offset + mode.chunk);
+      const buf = await file.slice(offset, end).arrayBuffer();
+      const packet = new Uint8Array(9 + buf.byteLength);
+      packet.set(header, 0);
+      view.setUint32(5, seq);
+      packet.set(new Uint8Array(buf), 9);
+      await sendBinary(packet, mode.highWater);
+      offset += buf.byteLength;
+      seq += 1;
+      if (rec) rec.sent = offset;
+      state.bytesThisSec += buf.byteLength;
+    }
+    sendCtrl({ t: 'put-end', id });
+    const secs = (performance.now() - startedAt) / 1000;
+    toast(`「${file.name}」已发送，${(file.size / 1048576 / Math.max(secs, 0.001)).toFixed(1)} MB/s`);
+  } catch (e) {
+    toast('发送中断: ' + e.message, true);
+    inTransfers.delete(id);
+  }
+}
+
+/* ================================================================ 渲染 */
+
+function renderFiles() {
+  const ul = $('#fileList');
+  ul.textContent = '';
+  const files = state.files || [];
+  $('#emptyFiles').hidden = files.length > 0;
+  $('#emptyFiles').textContent = files.length ? '' : '电脑上没有文件';
+
+  for (const f of files) {
+    const li = document.createElement('li');
+    li.className = 'f-item';
+
+    const icon = document.createElement('span');
+    icon.className = 'f-icon';
+    const ext = f.name.includes('.') ? f.name.split('.').pop().slice(0, 3).toUpperCase() : 'FILE';
+    icon.textContent = ext;
+
+    const body = document.createElement('div');
+    body.className = 'f-body';
+    const nm = document.createElement('div');
+    nm.className = 'f-name';
+    nm.textContent = f.name;
+    const mt = document.createElement('div');
+    mt.className = 'f-meta';
+    mt.textContent = fmtBytes(f.size);
+    body.append(nm, mt);
+
+    const btn = document.createElement('button');
+    btn.className = 'dl';
+    btn.textContent = '下载';
+    btn.addEventListener('click', () => startDownload(f.name));
+
+    li.append(icon, body, btn);
+    ul.appendChild(li);
+  }
+}
+
+function updateProgressUI() {
+  const wrap = $('#transferInfo');
+  const items = [];
+  for (const t of outTransfers.values()) items.push(t);
+  for (const t of inTransfers.values()) items.push(t);
+
+  if (!items.length) {
+    wrap.textContent = '';
+    return;
+  }
+  const t = items[items.length - 1];
+  const done = t.status === 'running' ? t.received || t.sent || 0 : 0;
+  const total = t.size || 0;
+  const pct = total ? Math.min(100, (done / total) * 100) : 0;
+  wrap.textContent = `${t.name.slice(0, 18)} ${pct.toFixed(0)}%`;
+}
+
+/* 速度统计 */
+setInterval(() => {
+  const now = performance.now();
+  const dt = (now - state.lastTick) / 1000;
+  if (dt > 0) {
+    state.speed = state.bytesThisSec / dt;
+    state.bytesThisSec = 0;
+    state.lastTick = now;
+  }
+  $('#speedNow').textContent = state.dc && state.dc.readyState === 'open'
+    ? `${fmtBytes(state.speed)}/s`
+    : '—';
+  updateProgressUI();
+}, 500);
+
+/* ================================================================ 交互 */
+
+$('#connectBtn').addEventListener('click', connect);
+$('#room').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') connect();
+});
+
+$('#modeSeg').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-mode]');
+  if (!btn) return;
+  const mode = btn.dataset.mode;
+  state.mode = mode;
+  [...$('#modeSeg').children].forEach((b) => b.classList.toggle('active', b === btn));
+  $('#modeHint').textContent = MODES[mode].hint;
+  toast(mode === 'latency' ? '已切到延迟优先' : '已切到速度优先');
+});
+
+$('#refreshBtn').addEventListener('click', () => {
+  sendCtrl({ t: 'list' });
+  toast('已刷新');
+});
+
+$('#uploadBtn').addEventListener('click', () => $('#picker').click());
+$('#picker').addEventListener('change', () => {
+  const files = Array.from($('#picker').files || []);
+  $('#picker').value = '';
+  if (!files.length) return;
+  for (const f of files) startUpload(f);
+});
+
+/* 从 URL 读房间码 */
+const qs = new URLSearchParams(location.search);
+const r = qs.get('r') || qs.get('room');
+if (r) {
+  $('#room').value = r.toUpperCase();
+  setTimeout(connect, 300);
+}
+const saved = localStorage.getItem('lanpunch_room');
+if (saved && !r) $('#room').value = saved;
+$('#room').addEventListener('change', () => {
+  localStorage.setItem('lanpunch_room', $('#room').value.trim().toUpperCase());
+});
+
+/* 轮询文件列表（电脑端可能新增文件） */
+setInterval(() => {
+  if (state.dc && state.dc.readyState === 'open' && document.visibilityState === 'visible') {
+    sendCtrl({ t: 'list' });
+  }
+}, 15000);
