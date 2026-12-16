@@ -1,0 +1,83 @@
+﻿<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b0d12">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="format-detection" content="telephone=no">
+<title>内网穿透 · 手机端</title>
+<link rel="stylesheet" href="./style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%238b5cf6'/%3E%3Cpath d='M30 38h40M62 30l8 8-8 8M70 62H30M38 54l-8 8 8 8' stroke='%23fff' stroke-width='8' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+</head>
+<body>
+
+<header class="top">
+  <div class="brand">
+    <span class="logo">⇅</span>
+    <div class="titles">
+      <h1>内网穿透</h1>
+      <p id="sub">手机直连家里的电脑</p>
+    </div>
+  </div>
+  <span class="dot" id="dot"></span>
+</header>
+
+<main>
+  <!-- 连接面板 -->
+  <section class="panel" id="connectPanel">
+    <label class="lbl">房间码</label>
+    <div class="row">
+      <input id="room" placeholder="ABCD2345" maxlength="8" autocapitalize="characters"
+             autocomplete="off" spellcheck="false" inputmode="text">
+      <button class="primary" id="connectBtn">连接</button>
+    </div>
+    <p class="hint">在电脑上双击「启动穿透.cmd」，控制台会显示房间码</p>
+  </section>
+
+  <!-- 已连接 -->
+  <div id="mainPanel" hidden>
+    <section class="panel status-panel">
+      <div class="status-line">
+        <span class="badge" id="connBadge">连接中…</span>
+        <span class="meta" id="connMeta"></span>
+      </div>
+      <div class="status-line sub">
+        <span id="speedNow">—</span>
+        <span id="transferInfo"></span>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="lbl-row">
+        <span class="lbl">传输模式</span>
+        <span class="lbl-hint" id="modeHint">大块传输，吞吐优先</span>
+      </div>
+      <div class="seg" id="modeSeg">
+        <button data-mode="latency">延迟优先</button>
+        <button data-mode="throughput" class="active">速度优先</button>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="lbl-row">
+        <span class="lbl">电脑上的文件</span>
+        <button class="tiny" id="refreshBtn">刷新</button>
+      </div>
+      <ul class="filelist" id="fileList"></ul>
+      <p class="empty" id="emptyFiles">连接后自动加载…</p>
+    </section>
+
+    <section class="panel">
+      <button class="primary wide" id="uploadBtn">上传文件到电脑</button>
+      <input type="file" id="picker" multiple hidden>
+    </section>
+  </div>
+</main>
+
+<div class="toast-wrap" id="toasts"></div>
+
+<script src="./mqtt.min.js"></script>
+<script src="./app.js"></script>
+</body>
+</html>
