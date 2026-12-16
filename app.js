@@ -69,6 +69,7 @@ const state = {
   speed: 0,
   activeTransfers: new Map(),
   transferSeq: 0,
+  pendingIce: [], // answer 落地前收到的候选先攒着，否则 iOS 会直接抛异常丢候选
 };
 
 const outTransfers = new Map(); // 下载中（电脑→手机）
@@ -145,6 +146,7 @@ async function startPeer() {
       /* 忽略 */
     }
   }
+  state.pendingIce.length = 0;
   const pc = new RTCPeerConnection({ iceServers: ICE });
   state.pc = pc;
 
@@ -152,11 +154,12 @@ async function startPeer() {
     if (e.candidate && e.candidate.candidate) publish({ t: 'ice', c: e.candidate.toJSON() });
   };
   pc.onconnectionstatechange = () => {
+    if (state.pc !== pc) return;
     const s = pc.connectionState;
     if (s === 'connected') {
       checkConnType();
     } else if (s === 'failed') {
-      setDot('bad', '连接失败，可能双方都是对称 NAT');
+      showReconnect('连接失败，可能双方都是对称 NAT');
     } else if (s === 'disconnected') {
       setDot('wait', '连接中断，试图恢复…');
     }
@@ -184,8 +187,17 @@ function onSignal(_topic, payload) {
   (async () => {
     try {
       if (msg.t === 'answer') {
+        if (!state.pc) return;
         await state.pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
+        await flushPendingIce();
       } else if (msg.t === 'ice') {
+        if (!state.pc) return;
+        // 电脑端的候选常比 answer 先到（同一 MQTT 连接上先发候选后发 answer），
+        // 此时 remoteDescription 还是 null，addIceCandidate 会抛错并丢掉候选。
+        if (!state.pc.remoteDescription) {
+          state.pendingIce.push(msg.c);
+          return;
+        }
         await state.pc.addIceCandidate(msg.c);
       } else if (msg.t === 'online') {
         // 电脑端在线，可以发 offer 了（重复发一次无妨）
@@ -194,6 +206,32 @@ function onSignal(_topic, payload) {
       console.warn('信令处理失败', e);
     }
   })();
+}
+
+async function flushPendingIce() {
+  const list = state.pendingIce.splice(0);
+  for (const c of list) {
+    try {
+      await state.pc.addIceCandidate(c);
+    } catch (e) {
+      console.warn('候选丢弃', e);
+    }
+  }
+}
+
+/** 连不上/断开时把界面还回可重连状态，否则 iOS 切后台回来只能刷新页面 */
+function showReconnect(reason) {
+  setDot('bad', reason);
+  $('#mainPanel').hidden = true;
+  $('#connectPanel').hidden = false;
+  const btn = $('#connectBtn');
+  btn.disabled = false;
+  btn.textContent = '重新连接';
+  $('#connBadge').textContent = '已断开';
+  $('#connBadge').className = 'badge';
+  outTransfers.clear();
+  inTransfers.clear();
+  updateProgressUI();
 }
 
 async function checkConnType() {
@@ -230,7 +268,9 @@ function setupChannel(dc) {
     sendCtrl({ t: 'list' });
   };
   dc.onclose = () => {
-    setDot('wait', '连接已断开');
+    if (state.dc !== dc) return; // 旧通道的关闭事件，重连后不用管
+    // iOS 切后台再回来 WebRTC 必断，这里把界面还回可重连状态，否则只能刷新页面
+    showReconnect('连接已断开，请重新连接');
   };
   dc.onerror = (e) => {
     console.warn('dc error', e);
@@ -254,7 +294,7 @@ function sendCtrl(obj) {
 }
 
 async function sendBinary(buf, highWater) {
-  while (state.dc && state.dc.bufferedAmount > highWater) {
+  while (state.dc && state.dc.readyState === 'open' && state.dc.bufferedAmount > highWater) {
     await sleep(4);
   }
   if (!state.dc || state.dc.readyState !== 'open') throw new Error('通道已关闭');
@@ -346,6 +386,7 @@ function startDownload(name) {
     size: 0,
     status: 'waiting',
     startedAt: performance.now(),
+    lastAt: performance.now(),
   };
   outTransfers.set(id, rec);
   sendCtrl({ t: 'get', id, name, mode: state.mode });
@@ -360,6 +401,12 @@ function finishDownload(id) {
   const secs = (performance.now() - t.startedAt) / 1000;
   const blob = new Blob(t.chunks, { type: 'application/octet-stream' });
   t.chunks = null;
+  if (t.size && blob.size !== t.size) {
+    // 少收/多收都不能当成功保存，否则用户拿到的是一份静默损坏的文件
+    toast(`「${t.name}」大小不一致：收到 ${fmtBytes(blob.size)}，应为 ${fmtBytes(t.size)}`, true);
+    updateProgressUI();
+    return;
+  }
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -376,7 +423,17 @@ function finishDownload(id) {
 
 function startUpload(file) {
   const id = (++state.transferSeq) >>> 0;
-  inTransfers.set(id, { id, file, name: file.name, size: file.size, sent: 0, status: 'waiting' });
+  const now = performance.now();
+  inTransfers.set(id, {
+    id,
+    file,
+    name: file.name,
+    size: file.size,
+    sent: 0,
+    status: 'waiting',
+    createdAt: now,
+    lastAt: now,
+  });
   sendCtrl({ t: 'put', id, name: file.name, size: file.size, mode: state.mode });
   updateProgressUI();
 }
@@ -397,13 +454,16 @@ async function sendFileData(id, file) {
       const end = Math.min(file.size, offset + mode.chunk);
       const buf = await file.slice(offset, end).arrayBuffer();
       const packet = new Uint8Array(9 + buf.byteLength);
+      view.setUint32(5, seq); // 先改 header 再拷进包，否则包里带的是上一块的序号
       packet.set(header, 0);
-      view.setUint32(5, seq);
       packet.set(new Uint8Array(buf), 9);
       await sendBinary(packet, mode.highWater);
       offset += buf.byteLength;
       seq += 1;
-      if (rec) rec.sent = offset;
+      if (rec) {
+        rec.sent = offset;
+        rec.lastAt = performance.now();
+      }
       state.bytesThisSec += buf.byteLength;
     }
     sendCtrl({ t: 'put-end', id });
@@ -412,6 +472,8 @@ async function sendFileData(id, file) {
   } catch (e) {
     toast('发送中断: ' + e.message, true);
     inTransfers.delete(id);
+    // 不告诉电脑端的话，它那边会一直挂着半截文件和打开的句柄
+    sendCtrl({ t: 'abort', id });
   }
 }
 
