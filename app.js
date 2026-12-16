@@ -323,6 +323,7 @@ function onControl(raw) {
     if (t) {
       t.size = msg.size;
       t.startedAt = performance.now();
+      t.lastAt = t.startedAt;
       t.status = 'running';
       updateProgressUI();
     }
@@ -337,6 +338,7 @@ function onControl(raw) {
     if (file) {
       file.serverName = msg.name;
       file.status = 'running';
+      file.lastAt = performance.now();
       sendFileData(msg.id, file.file).catch((e) => toast('上传失败: ' + e.message, true));
     }
     return;
@@ -372,6 +374,7 @@ function onBinary(data) {
   t.received += payload.length;
   state.bytesThisSec += payload.length;
   t.status = 'running';
+  t.lastAt = performance.now();
 }
 
 /* ================================================================ 下载（电脑 → 手机） */
@@ -544,8 +547,31 @@ setInterval(() => {
   $('#speedNow').textContent = state.dc && state.dc.readyState === 'open'
     ? `${fmtBytes(state.speed)}/s`
     : '—';
+  sweepTransfers(now);
   updateProgressUI();
 }, 500);
+
+/**
+ * 传输看门狗：电脑端中途挂掉/断线时，transfer 记录和已收的 chunk 会一直挂在内存里
+ * （iOS 上就是内存泄漏），这里超时就丢掉并提示。
+ */
+function sweepTransfers(now) {
+  const IDLE_MS = 25000;
+  for (const [id, t] of outTransfers) {
+    if (now - t.lastAt > IDLE_MS) {
+      outTransfers.delete(id);
+      t.chunks = null;
+      toast(`「${t.name}」下载超时，已中止`, true);
+    }
+  }
+  for (const [id, t] of inTransfers) {
+    if (now - t.lastAt > IDLE_MS) {
+      inTransfers.delete(id);
+      sendCtrl({ t: 'abort', id });
+      toast(`「${t.name}」上传超时，已中止`, true);
+    }
+  }
+}
 
 /* ================================================================ 交互 */
 
