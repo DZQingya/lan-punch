@@ -1,4 +1,4 @@
-﻿<!doctype html>
+<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -37,6 +37,16 @@
       <button class="primary" id="connectBtn">连接</button>
     </div>
     <p class="hint">在电脑上双击「启动穿透.cmd」，控制台会显示房间码</p>
+
+    <div class="lbl-row" style="margin-top:14px">
+      <span class="lbl">连接方式</span>
+      <span class="lbl-hint" id="transportHint">自动：先直连，打不通自动切中继</span>
+    </div>
+    <div class="seg" id="transportSeg">
+      <button data-tp="auto" class="active">自动</button>
+      <button data-tp="p2p">直连</button>
+      <button data-tp="mqtt">中继</button>
+    </div>
   </section>
 
   <!-- 已连接 -->
