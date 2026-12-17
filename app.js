@@ -613,6 +613,14 @@ function rdBindTouch() {
       // 放大状态：单指拖动 = 平移画面（否则只能看中间一块）
       rd.panX += e.clientX - lastX;
       rd.panY += e.clientY - lastY;
+      // 限制平移范围，别把画面整个拖出舞台
+      const stage = c.parentElement;
+      if (stage) {
+        const maxX = Math.max(0, (c.clientWidth * rd.zoom - stage.clientWidth) / 2);
+        const maxY = Math.max(0, (c.clientHeight * rd.zoom - stage.clientHeight) / 2);
+        rd.panX = Math.max(-maxX, Math.min(maxX, rd.panX));
+        rd.panY = Math.max(-maxY, Math.min(maxY, rd.panY));
+      }
       lastX = e.clientX;
       lastY = e.clientY;
       applyRdZoom();
@@ -965,6 +973,9 @@ $('#rdFit').addEventListener('click', () => {
 });
 $('#rdQuality').addEventListener('change', () => {
   if (!rd.active) return;
+  // 这里也会先收到 PC 的 rd-stopped，必须把 startAt 一起刷新生效，
+  // 否则 1.2 秒守卫用的是上次 rdStart 的时间，旧会话已跑几秒 → 守卫失效 → 覆盖层被关
+  rd.startAt = Date.now();
   sendCtrl({ t: 'rd', op: 'stop' });
   const w = Number($('#rdQuality').value) || 960;
   setTimeout(() => sendCtrl({ t: 'rd', op: 'start', fps: (w >= 1280 ? 20 : 22), q: 62, w }), 120);
