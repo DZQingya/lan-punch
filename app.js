@@ -438,6 +438,8 @@ const rd = {
   t0: 0,
   pending: false,
   dropped: 0,
+  padMode: true, // 触摸板模式（false = 直接点屏幕）
+  zoom: 1,
 };
 
 /** 正在拼接的帧：frameId -> { parts, got } */
@@ -540,6 +542,16 @@ function rdStart() {
   rd.t0 = performance.now();
   $('#rdOverlay').hidden = false;
   $('#rdStat').textContent = '正在启动…';
+  rd.zoom = 1;
+  applyRdZoom();
+  $('#rdPad').textContent = rd.padMode ? '触摸板' : '直接点';
+  $('#rdPad').classList.toggle('on', rd.padMode);
+  // 尝试全屏（iOS Safari 不支持 requestFullscreen，静默忽略；用户可手动横屏）
+  try {
+    document.documentElement.requestFullscreen?.();
+  } catch {
+    /* 忽略 */
+  }
   const w = Number($('#rdQuality').value) || 1280;
   sendCtrl({ t: 'rd', op: 'start', fps: 12, q: 62, w });
 }
@@ -560,22 +572,42 @@ function rdBindTouch() {
   const c = $('#rdCanvas');
   let down = null;
   let longTimer = null;
+  let lastX = 0;
+  let lastY = 0;
+  let pinch = null;
+
+  const dist = (t) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
 
   c.addEventListener('pointerdown', (e) => {
     e.preventDefault();
     down = { x: e.clientX, y: e.clientY, t: Date.now() };
+    lastX = e.clientX;
+    lastY = e.clientY;
     clearTimeout(longTimer);
-    longTimer = setTimeout(() => {
-      if (!down) return;
-      rdInput({ kind: 'rclick', ...rdNorm(down.x, down.y) });
-      down = null;
-      if (navigator.vibrate) navigator.vibrate(15);
-    }, 550);
+    if (rd.padMode) {
+      // 触摸板模式：长按 = 右键
+      longTimer = setTimeout(() => {
+        if (!down) return;
+        rdInput({ kind: 'rclick' });
+        down = null;
+        if (navigator.vibrate) navigator.vibrate(15);
+      }, 550);
+    }
   });
 
   c.addEventListener('pointermove', (e) => {
     if (!down) return;
-    if (Math.hypot(e.clientX - down.x, e.clientY - down.y) > 12) clearTimeout(longTimer);
+    if (rd.padMode) {
+      // 触摸板：手指拖动 = 光标相对移动
+      const dx = e.clientX - lastX;
+      const dy = e.clientY - lastY;
+      if (Math.abs(dx) + Math.abs(dy) >= 2) {
+        rdInput({ kind: 'relmove', dx, dy });
+        lastX = e.clientX;
+        lastY = e.clientY;
+        if (Math.hypot(e.clientX - down.x, e.clientY - down.y) > 10) clearTimeout(longTimer);
+      }
+    }
   });
 
   c.addEventListener('pointerup', (e) => {
@@ -583,13 +615,43 @@ function rdBindTouch() {
     if (!down) return;
     const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y);
     const held = Date.now() - down.t;
-    if (moved < 12 && held < 500) rdInput({ kind: 'click', ...rdNorm(e.clientX, e.clientY) });
+    if (moved < 10 && held < 450) {
+      if (rd.padMode) rdInput({ kind: 'click' });
+      else rdInput({ kind: 'click', ...rdNorm(e.clientX, e.clientY) });
+    }
     down = null;
   });
 
   c.addEventListener('pointercancel', () => {
     clearTimeout(longTimer);
     down = null;
+  });
+
+  // 双指捏合缩放（本地视图，不改变电脑分辨率）
+  c.addEventListener(
+    'touchstart',
+    (e) => {
+      if (e.touches.length === 2) {
+        pinch = { d: dist(e.touches), zoom: rd.zoom };
+        down = null;
+        clearTimeout(longTimer);
+      }
+    },
+    { passive: true }
+  );
+  c.addEventListener(
+    'touchmove',
+    (e) => {
+      if (e.touches.length === 2 && pinch) {
+        e.preventDefault();
+        rd.zoom = Math.max(0.6, Math.min(4, pinch.zoom * (dist(e.touches) / pinch.d)));
+        applyRdZoom();
+      }
+    },
+    { passive: false }
+  );
+  c.addEventListener('touchend', (e) => {
+    if (e.touches.length < 2) pinch = null;
   });
 
   // 鼠标滚轮（桌面浏览器）
@@ -601,6 +663,14 @@ function rdBindTouch() {
     },
     { passive: false }
   );
+}
+
+function applyRdZoom() {
+  const c = $('#rdCanvas');
+  if (!c) return;
+  c.style.transform = `scale(${rd.zoom})`;
+  const btn = $('#rdFit');
+  if (btn) btn.textContent = Math.round(rd.zoom * 100) + '%';
 }
 
 /* ================================================================ 下载（电脑 → 手机） */
@@ -857,6 +927,19 @@ rdBindTouch();
 
 $('#rdBtn').addEventListener('click', rdStart);
 $('#rdClose').addEventListener('click', rdStop);
+
+$('#rdPad').addEventListener('click', () => {
+  rd.padMode = !rd.padMode;
+  $('#rdPad').textContent = rd.padMode ? '触摸板' : '直接点';
+  $('#rdPad').classList.toggle('on', rd.padMode);
+});
+
+$('#rdLMB').addEventListener('click', () => rdInput({ kind: 'click' }));
+$('#rdRMB').addEventListener('click', () => rdInput({ kind: 'rclick' }));
+$('#rdFit').addEventListener('click', () => {
+  rd.zoom = 1;
+  applyRdZoom();
+});
 $('#rdQuality').addEventListener('change', () => {
   if (!rd.active) return;
   sendCtrl({ t: 'rd', op: 'stop' });
