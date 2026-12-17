@@ -382,3 +382,31 @@ input#room::placeholder { color: #3c4557; letter-spacing: 3px; }
   padding-bottom: max(8px, env(safe-area-inset-bottom));
   background: rgba(15, 18, 24, 0.9);
 }
+/* 远程桌面底部控制条 */
+.rd-controls {
+  display: flex;
+  gap: 8px;
+  padding: 8px 12px;
+  background: rgba(15, 18, 24, 0.95);
+  border-top: 1px solid var(--border-soft);
+  flex: none;
+}
+.rd-cbtn {
+  flex: 1;
+  padding: 12px 6px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: #12161e;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  user-select: none;
+}
+.rd-cbtn:active { transform: scale(0.97); }
+.rd-cbtn.on {
+  background: rgba(59, 130, 246, 0.2);
+  border-color: rgba(59, 130, 246, 0.45);
+  color: #9ec4ff;
+}
