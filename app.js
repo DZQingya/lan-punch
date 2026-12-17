@@ -245,6 +245,13 @@ function showReconnect(reason) {
   btn.textContent = '重新连接';
   $('#connBadge').textContent = '已断开';
   $('#connBadge').className = 'badge';
+  // 断线时远程桌面覆盖层必须收掉，否则用户看到的是定格黑屏 + 被盖住的重连面板
+  if (rd.active) {
+    rd.active = false;
+    if (rd.ctx) rd.ctx.clearRect(0, 0, rd.canvas.width, rd.canvas.height);
+  }
+  rdFrames.clear();
+  $('#rdOverlay').hidden = true;
   outTransfers.clear();
   inTransfers.clear();
   updateProgressUI();
@@ -854,4 +861,15 @@ $('#rdQuality').addEventListener('change', () => {
 
 document.addEventListener('visibilitychange', () => {
   if (document.hidden && rd.active) rdStop();
+});
+
+// 关页面/切走时主动告别，否则电脑端要等 ICE 判定失败（约 26 秒）才清理
+window.addEventListener('pagehide', () => {
+  try {
+    if (state.dc && state.dc.readyState === 'open') {
+      state.dc.send(JSON.stringify({ t: 'bye' }));
+    }
+  } catch {
+    /* 忽略 */
+  }
 });
