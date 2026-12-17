@@ -428,20 +428,59 @@ const rd = {
   dropped: 0,
 };
 
+/** 正在拼接的帧：frameId -> { parts, got } */
+const rdFrames = new Map();
+
 function onRdFrame(buf) {
   if (!rd.active || !rd.ctx) return;
   const view = new DataView(buf);
-  if (view.byteLength < 13) return;
-  const sw = view.getUint32(9);
-  if (sw) rd.screenW = sw;
+  if (view.byteLength < 15) return;
 
+  const frameId = view.getUint32(1);
+  const idx = view.getUint8(5);
+  const total = view.getUint8(6) || 1;
+  const sw = view.getUint32(7);
+  const sh = view.getUint32(11);
+  if (sw) rd.screenW = sw;
+  if (sh) rd.screenH = sh;
+
+  // SCTP 单消息上限 65536，电脑端把一帧切成多块发，这里按 frameId 拼回去
+  let f = rdFrames.get(frameId);
+  if (!f) {
+    f = { parts: new Array(total).fill(null), got: 0, t: Date.now() };
+    rdFrames.set(frameId, f);
+    // 丢掉已经不可能拼完的旧半成品（丢块/断线留下的），否则会慢慢泄漏
+    const now = Date.now();
+    for (const [id, pf] of rdFrames) {
+      if (id !== frameId && now - pf.t > 500) rdFrames.delete(id);
+    }
+  }
+  if (idx >= f.parts.length || f.parts[idx]) return;
+  f.parts[idx] = new Uint8Array(buf.slice(15));
+  f.got += 1;
+
+  if (f.got === f.parts.length) {
+    rdFrames.clear(); // 拼完就清空，旧的半成品一并丢掉
+    const jpg = new Uint8Array(f.parts.reduce((n, c) => n + c.length, 0));
+    let off = 0;
+    for (const c of f.parts) {
+      jpg.set(c, off);
+      off += c.length;
+    }
+    renderRdFrame(jpg);
+  }
+
+  // 半截帧最多留 6 个，防止丢块时无限堆积
+  if (rdFrames.size > 6) rdFrames.delete(rdFrames.keys().next().value);
+}
+
+function renderRdFrame(jpg) {
   // 上一帧还没解码完就直接丢，宁可掉帧也不要延迟堆积
   if (rd.pending) {
     rd.dropped += 1;
     return;
   }
   rd.pending = true;
-  const jpg = new Uint8Array(buf, 13);
   createImageBitmap(new Blob([jpg], { type: 'image/jpeg' }))
     .then((bmp) => {
       const c = rd.canvas;
