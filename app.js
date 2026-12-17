@@ -388,6 +388,11 @@ function onControl(raw) {
     $('#rdStat').textContent = `${msg.screenW}×${msg.screenH} · 连接中…`;
     return;
   }
+  if (msg.t === 'rd-ping') {
+    // 回 pong，让电脑端知道手机还活着（拔网时它会 6 秒超时自停）
+    sendCtrl({ t: 'rd', op: 'pong' });
+    return;
+  }
   if (msg.t === 'rd-stopped') {
     if (rd.active) {
       rd.active = false;
@@ -869,6 +874,11 @@ window.addEventListener('pagehide', () => {
     if (state.dc && state.dc.readyState === 'open') {
       state.dc.send(JSON.stringify({ t: 'bye' }));
     }
+  } catch {
+    /* 忽略 */
+  }
+  try {
+    publish({ t: 'bye' }); // DataChannel 可能来不及 flush，MQTT 再补一次
   } catch {
     /* 忽略 */
   }
