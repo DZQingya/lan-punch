@@ -34,6 +34,14 @@ const ICE = [
   }
 })();
 
+// 默认兜底：evan-brass 的公开免费 TURN（不需要注册）。不稳定时可在 URL 上用 ?turn= 覆盖。
+if (!ICE.some((s) => String(s.urls).startsWith('turn'))) {
+  const TURN = { urls: 'turn:turn.evan-brass.net:3478', username: 'user', credential: 'password' };
+  ICE.push(TURN);
+  ICE.push({ ...TURN, urls: 'turn:turn.evan-brass.net:3478?transport=tcp' });
+  ICE.push({ ...TURN, urls: 'turns:turn.evan-brass.net:443?transport=tcp' });
+}
+
 const MODES = {
   latency: { chunk: 16 * 1024, highWater: 128 * 1024, hint: '小块立即发，交互响应优先' },
   // SCTP 单消息上限 65536，减去 9 字节协议头
