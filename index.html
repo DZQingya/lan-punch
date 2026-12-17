@@ -1,4 +1,4 @@
-﻿<!doctype html>
+<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -68,11 +68,33 @@
       <p class="empty" id="emptyFiles">连接后自动加载…</p>
     </section>
 
-    <section class="panel">
-      <button class="primary wide" id="uploadBtn">上传文件到电脑</button>
-      <input type="file" id="picker" multiple hidden>
-    </section>
+  <section class="panel">
+    <button class="primary wide" id="uploadBtn">上传文件到电脑</button>
+    <input type="file" id="picker" multiple hidden>
+  </section>
+
+  <section class="panel">
+    <button class="primary wide rd-open" id="rdBtn">远程控制电脑</button>
+    <p class="rd-tip">看屏幕、点鼠标、滚动。带宽约占 0.5–1 MB/s。</p>
+  </section>
+</div>
+
+<div class="rd-overlay" id="rdOverlay" hidden>
+  <div class="rd-bar">
+    <span id="rdStat">正在启动…</span>
+    <span class="rd-spacer"></span>
+    <select id="rdQuality" class="rd-select">
+      <option value="960">流畅</option>
+      <option value="1280" selected>清晰</option>
+      <option value="1600">高清</option>
+    </select>
+    <button class="rd-close" id="rdClose">退出</button>
   </div>
+  <div class="rd-stage" id="rdStage">
+    <canvas id="rdCanvas"></canvas>
+  </div>
+  <div class="rd-hint" id="rdHint">轻点=单击 · 长按=右键 · 双指上下滑=滚动</div>
+</div>
 </main>
 
 <div class="toast-wrap" id="toasts"></div>
