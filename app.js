@@ -1,4 +1,4 @@
-'use strict';
+﻿'use strict';
 
 /* ================================================================ 配置 */
 
@@ -552,8 +552,8 @@ function rdStart() {
   } catch {
     /* 忽略 */
   }
-  const w = Number($('#rdQuality').value) || 1280;
-  sendCtrl({ t: 'rd', op: 'start', fps: 12, q: 62, w });
+  const w = Number($('#rdQuality').value) || 960;
+  sendCtrl({ t: 'rd', op: 'start', fps: (w >= 1280 ? 20 : 22), q: 62, w });
 }
 
 function rdStop() {
@@ -943,8 +943,8 @@ $('#rdFit').addEventListener('click', () => {
 $('#rdQuality').addEventListener('change', () => {
   if (!rd.active) return;
   sendCtrl({ t: 'rd', op: 'stop' });
-  const w = Number($('#rdQuality').value) || 1280;
-  setTimeout(() => sendCtrl({ t: 'rd', op: 'start', fps: 12, q: 62, w }), 120);
+  const w = Number($('#rdQuality').value) || 960;
+  setTimeout(() => sendCtrl({ t: 'rd', op: 'start', fps: (w >= 1280 ? 20 : 22), q: 62, w }), 120);
 });
 
 document.addEventListener('visibilitychange', () => {
@@ -966,3 +966,8 @@ window.addEventListener('pagehide', () => {
     /* 忽略 */
   }
 });
+
+// PWA：注册 Service Worker（断网时用缓存兜底，不影响 WebRTC 信令）
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('./sw.js').catch(() => {});
+}
