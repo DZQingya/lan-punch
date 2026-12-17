@@ -1,4 +1,4 @@
-﻿'use strict';
+'use strict';
 
 /* ================================================================ 配置 */
 
@@ -98,6 +98,9 @@ async function connect() {
     return;
   }
   state.room = room;
+  // ?r= 是程序赋值不会触发 change 事件，所以在这里也存一次，
+  // 否则从主屏（start_url 不带 r）启动时房间号是空的
+  localStorage.setItem('lanpunch_room', room);
   state.topic = `lanpunch/v2/${room}/signal`;
   $('#connectBtn').disabled = true;
   $('#connectBtn').textContent = '连接中…';
@@ -394,6 +397,9 @@ function onControl(raw) {
     return;
   }
   if (msg.t === 'rd-stopped') {
+    // 刚发起 start 时 PC 会先停掉旧会话并发一条 rd-stopped，
+    // 那不是"结束"，别把刚进来的画面关掉（切清晰度/重进都会触发）
+    if (Date.now() - rd.startAt < 1200) return;
     if (rd.active) {
       rd.active = false;
       $('#rdOverlay').hidden = true;
@@ -440,6 +446,9 @@ const rd = {
   dropped: 0,
   padMode: true, // 触摸板模式（false = 直接点屏幕）
   zoom: 1,
+  panX: 0,
+  panY: 0,
+  startAt: 0,
 };
 
 /** 正在拼接的帧：frameId -> { parts, got } */
@@ -540,9 +549,12 @@ function rdStart() {
   rd.frames = 0;
   rd.dropped = 0;
   rd.t0 = performance.now();
+  rd.startAt = Date.now();
   $('#rdOverlay').hidden = false;
   $('#rdStat').textContent = '正在启动…';
   rd.zoom = 1;
+  rd.panX = 0;
+  rd.panY = 0;
   applyRdZoom();
   $('#rdPad').textContent = rd.padMode ? '触摸板' : '直接点';
   $('#rdPad').classList.toggle('on', rd.padMode);
@@ -597,6 +609,15 @@ function rdBindTouch() {
 
   c.addEventListener('pointermove', (e) => {
     if (!down) return;
+    if (rd.zoom > 1.05) {
+      // 放大状态：单指拖动 = 平移画面（否则只能看中间一块）
+      rd.panX += e.clientX - lastX;
+      rd.panY += e.clientY - lastY;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      applyRdZoom();
+      return;
+    }
     if (rd.padMode) {
       // 触摸板：手指拖动 = 光标相对移动
       const dx = e.clientX - lastX;
@@ -668,7 +689,7 @@ function rdBindTouch() {
 function applyRdZoom() {
   const c = $('#rdCanvas');
   if (!c) return;
-  c.style.transform = `scale(${rd.zoom})`;
+  c.style.transform = `translate(${rd.panX}px, ${rd.panY}px) scale(${rd.zoom})`;
   const btn = $('#rdFit');
   if (btn) btn.textContent = Math.round(rd.zoom * 100) + '%';
 }
@@ -938,6 +959,8 @@ $('#rdLMB').addEventListener('click', () => rdInput({ kind: 'click' }));
 $('#rdRMB').addEventListener('click', () => rdInput({ kind: 'rclick' }));
 $('#rdFit').addEventListener('click', () => {
   rd.zoom = 1;
+  rd.panX = 0;
+  rd.panY = 0;
   applyRdZoom();
 });
 $('#rdQuality').addEventListener('change', () => {
