@@ -1,0 +1,22 @@
+{
+  "name": "远程控制 · 内网穿透",
+  "short_name": "远程控制",
+  "description": "手机远程控制电脑屏幕与鼠标键盘",
+  "start_url": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0b0f14",
+  "theme_color": "#0b0f14",
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}
