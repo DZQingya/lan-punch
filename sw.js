@@ -6,7 +6,17 @@
  */
 
 const CACHE = 'lanpunch-shell-v1';
-const SHELL = ['./', './index.html', './app.js', './style.css', './mqtt.min.js', './icon-192.png'];
+const SHELL = [
+  './',
+  './index.html',
+  './app.js',
+  './style.css',
+  './mqtt.min.js',
+  './manifest.json',
+  './icon-192.png',
+  './icon-512.png',
+  './icon-180.png',
+];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
