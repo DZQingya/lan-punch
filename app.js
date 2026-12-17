@@ -108,6 +108,12 @@ async function connect() {
     await startPeer();
   } catch (e) {
     toast('连接失败: ' + e.message, true);
+    try {
+      state.client?.end(true);
+    } catch {
+      /* 忽略 */
+    }
+    state.client = null;
     $('#connectBtn').disabled = false;
     $('#connectBtn').textContent = '连接';
     setDot('bad', '连接失败');
@@ -116,6 +122,16 @@ async function connect() {
 
 function connectMqtt() {
   return new Promise((resolve, reject) => {
+    // 重连时先关掉旧信令连接：它还订阅着同一个 topic，回调却指向新的 state.pc，
+    // 会让同一份 answer/候选被处理两遍
+    if (state.client) {
+      try {
+        state.client.end(true);
+      } catch {
+        /* 忽略 */
+      }
+      state.client = null;
+    }
     const client = mqtt.connect(BROKER, {
       clientId: `lanpunch_ph_${randId()}`,
       connectTimeout: 12000,
@@ -357,13 +373,33 @@ function onControl(raw) {
     outTransfers.delete(msg.id);
     inTransfers.delete(msg.id);
     updateProgressUI();
+    return;
+  }
+  if (msg.t === 'rd-started') {
+    rd.screenW = msg.screenW || 0;
+    rd.screenH = msg.screenH || 0;
+    $('#rdStat').textContent = `${msg.screenW}×${msg.screenH} · 连接中…`;
+    return;
+  }
+  if (msg.t === 'rd-stopped') {
+    if (rd.active) {
+      rd.active = false;
+      $('#rdOverlay').hidden = true;
+      toast('电脑端已停止远程桌面');
+    }
+    return;
   }
 }
 
 function onBinary(data) {
   const view = new DataView(data);
-  if (view.byteLength < 9) return;
+  if (view.byteLength < 1) return;
   const type = view.getUint8(0);
+  if (type === 2) {
+    onRdFrame(data);
+    return;
+  }
+  if (view.byteLength < 9) return;
   if (type !== 1) return;
   const id = view.getUint32(1);
   const payload = new Uint8Array(data, 9);
@@ -375,6 +411,145 @@ function onBinary(data) {
   state.bytesThisSec += payload.length;
   t.status = 'running';
   t.lastAt = performance.now();
+}
+
+/* ================================================================ 下载（电脑 → 手机） */
+/* ================================================================ 远程桌面 */
+
+const rd = {
+  active: false,
+  screenW: 0,
+  screenH: 0,
+  canvas: null,
+  ctx: null,
+  frames: 0,
+  t0: 0,
+  pending: false,
+  dropped: 0,
+};
+
+function onRdFrame(buf) {
+  if (!rd.active || !rd.ctx) return;
+  const view = new DataView(buf);
+  if (view.byteLength < 13) return;
+  const sw = view.getUint32(9);
+  if (sw) rd.screenW = sw;
+
+  // 上一帧还没解码完就直接丢，宁可掉帧也不要延迟堆积
+  if (rd.pending) {
+    rd.dropped += 1;
+    return;
+  }
+  rd.pending = true;
+  const jpg = new Uint8Array(buf, 13);
+  createImageBitmap(new Blob([jpg], { type: 'image/jpeg' }))
+    .then((bmp) => {
+      const c = rd.canvas;
+      if (c.width !== bmp.width || c.height !== bmp.height) {
+        c.width = bmp.width;
+        c.height = bmp.height;
+      }
+      rd.ctx.drawImage(bmp, 0, 0);
+      bmp.close();
+      rd.frames += 1;
+      const secs = (performance.now() - rd.t0) / 1000;
+      if (secs > 1.5) {
+        $('#rdStat').textContent = `${Math.round(rd.frames / secs)} fps · ${rd.screenW}×${rd.screenH}`;
+      }
+    })
+    .catch(() => {})
+    .finally(() => {
+      rd.pending = false;
+    });
+}
+
+function rdNorm(clientX, clientY) {
+  const r = rd.canvas.getBoundingClientRect();
+  return {
+    x: Math.max(0, Math.min(1, (clientX - r.left) / r.width)),
+    y: Math.max(0, Math.min(1, (clientY - r.top) / r.height)),
+  };
+}
+
+function rdInput(obj) {
+  if (!rd.active) return;
+  sendCtrl({ t: 'rd', op: 'input', ...obj });
+}
+
+function rdStart() {
+  if (!state.dc || state.dc.readyState !== 'open') {
+    toast('先连上电脑', true);
+    return;
+  }
+  rd.canvas = $('#rdCanvas');
+  rd.ctx = rd.canvas.getContext('2d', { alpha: false });
+  rd.active = true;
+  rd.frames = 0;
+  rd.dropped = 0;
+  rd.t0 = performance.now();
+  $('#rdOverlay').hidden = false;
+  $('#rdStat').textContent = '正在启动…';
+  const w = Number($('#rdQuality').value) || 1280;
+  sendCtrl({ t: 'rd', op: 'start', fps: 12, q: 62, w });
+}
+
+function rdStop() {
+  if (!rd.active) return;
+  rd.active = false;
+  sendCtrl({ t: 'rd', op: 'stop' });
+  $('#rdOverlay').hidden = true;
+  if (rd.ctx) rd.ctx.clearRect(0, 0, rd.canvas.width, rd.canvas.height);
+  if (rd.frames) {
+    const secs = (performance.now() - rd.t0) / 1000;
+    toast(`远程桌面已退出 · ${Math.round(rd.frames / Math.max(secs, 0.1))} fps`);
+  }
+}
+
+function rdBindTouch() {
+  const c = $('#rdCanvas');
+  let down = null;
+  let longTimer = null;
+
+  c.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    down = { x: e.clientX, y: e.clientY, t: Date.now() };
+    clearTimeout(longTimer);
+    longTimer = setTimeout(() => {
+      if (!down) return;
+      rdInput({ kind: 'rclick', ...rdNorm(down.x, down.y) });
+      down = null;
+      if (navigator.vibrate) navigator.vibrate(15);
+    }, 550);
+  });
+
+  c.addEventListener('pointermove', (e) => {
+    if (!down) return;
+    if (Math.hypot(e.clientX - down.x, e.clientY - down.y) > 12) clearTimeout(longTimer);
+  });
+
+  c.addEventListener('pointerup', (e) => {
+    clearTimeout(longTimer);
+    if (!down) return;
+    const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y);
+    const held = Date.now() - down.t;
+    if (moved < 12 && held < 500) rdInput({ kind: 'click', ...rdNorm(e.clientX, e.clientY) });
+    down = null;
+  });
+
+  c.addEventListener('pointercancel', () => {
+    clearTimeout(longTimer);
+    down = null;
+  });
+
+  // 鼠标滚轮（桌面浏览器）
+  c.addEventListener(
+    'wheel',
+    (e) => {
+      e.preventDefault();
+      rdInput({ kind: 'wheel', ...rdNorm(e.clientX, e.clientY), delta: -e.deltaY });
+    },
+    { passive: false }
+  );
 }
 
 /* ================================================================ 下载（电脑 → 手机） */
@@ -444,6 +619,7 @@ function startUpload(file) {
 async function sendFileData(id, file) {
   const mode = MODES[state.mode];
   const rec = inTransfers.get(id);
+  const chan = state.dc; // 绑定本次上传的通道，重连后旧循环不能往新通道灌旧 id
   let offset = 0;
   let seq = 0;
   const header = new Uint8Array(9);
@@ -454,6 +630,7 @@ async function sendFileData(id, file) {
 
   try {
     while (offset < file.size) {
+      if (state.dc !== chan) throw new Error('连接已切换，上传中止');
       const end = Math.min(file.size, offset + mode.chunk);
       const buf = await file.slice(offset, end).arrayBuffer();
       const packet = new Uint8Array(9 + buf.byteLength);
@@ -622,3 +799,20 @@ setInterval(() => {
     sendCtrl({ t: 'list' });
   }
 }, 15000);
+
+/* ---------------- 远程桌面绑定 ---------------- */
+
+rdBindTouch();
+
+$('#rdBtn').addEventListener('click', rdStart);
+$('#rdClose').addEventListener('click', rdStop);
+$('#rdQuality').addEventListener('change', () => {
+  if (!rd.active) return;
+  sendCtrl({ t: 'rd', op: 'stop' });
+  const w = Number($('#rdQuality').value) || 1280;
+  setTimeout(() => sendCtrl({ t: 'rd', op: 'start', fps: 12, q: 62, w }), 120);
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && rd.active) rdStop();
+});
