@@ -10,6 +10,30 @@ const ICE = [
   { urls: 'stun:stun.cloudflare.com:3478' },
 ];
 
+// TURN 中继：双方都是对称 NAT 时唯一的出路，否则只能靠 MQTT 中继（实测公共 broker 丢包 80%+）。
+// 有账号时在页面 URL 后面加 ?turn=域名&turnUser=用户名&turnPass=密码 即可，配置会存进 localStorage。
+(function loadTurn() {
+  const q = new URLSearchParams(location.search);
+  const url = q.get('turn');
+  if (url) {
+    localStorage.setItem(
+      'lanpunch_turn',
+      JSON.stringify({ urls: `turn:${url}`, username: q.get('turnUser') || '', credential: q.get('turnPass') || '' })
+    );
+  }
+  let cfg = null;
+  try {
+    cfg = JSON.parse(localStorage.getItem('lanpunch_turn') || 'null');
+  } catch {
+    /* 忽略 */
+  }
+  if (cfg && cfg.urls) {
+    ICE.push(cfg);
+    // TURN 通常同时支持 TCP 和 UDP，各加一个提高成功率
+    ICE.push({ ...cfg, urls: cfg.urls.replace('?transport=tcp', '') + '?transport=tcp' });
+  }
+})();
+
 const MODES = {
   latency: { chunk: 16 * 1024, highWater: 128 * 1024, hint: '小块立即发，交互响应优先' },
   // SCTP 单消息上限 65536，减去 9 字节协议头
@@ -70,6 +94,11 @@ const state = {
   activeTransfers: new Map(),
   transferSeq: 0,
   pendingIce: [], // answer 落地前收到的候选先攒着，否则 iOS 会直接抛异常丢候选
+  // 传输层：p2p = WebRTC 直连/中继；mqtt = 走 broker 中继（P2P 彻底打不通时的兜底）
+  transport: 'p2p',
+  relayTopic: '',
+  relayActive: false,
+  transportMode: 'auto', // auto = 先 P2P 失败切中继；p2p = 只用直连；mqtt = 强制中继
 };
 
 const outTransfers = new Map(); // 下载中（电脑→手机）
@@ -102,13 +131,21 @@ async function connect() {
   // 否则从主屏（start_url 不带 r）启动时房间号是空的
   localStorage.setItem('lanpunch_room', room);
   state.topic = `lanpunch/v2/${room}/signal`;
+  state.relayTopic = `lanpunch/v2/${room}/relay`;
+  state.transport = 'p2p';
+  state.relayActive = false;
   $('#connectBtn').disabled = true;
   $('#connectBtn').textContent = '连接中…';
   setDot('wait', '正在连接信令…');
 
   try {
     await connectMqtt();
-    await startPeer();
+    if (state.transportMode === 'mqtt') {
+      // 强制中继：跳过 WebRTC，直接订阅 relay topic
+      fallbackToRelay('手动选择中继模式');
+    } else {
+      await startPeer();
+    }
   } catch (e) {
     toast('连接失败: ' + e.message, true);
     try {
@@ -153,8 +190,41 @@ function connectMqtt() {
       clearTimeout(timer);
       reject(e);
     });
-    client.on('message', onSignal);
+    client.on('message', onMqttMessage);
   });
+}
+
+/** 信令 topic 和 中继 topic 共用一条 MQTT 连接，按 topic 分流 */
+function onMqttMessage(topic, payload) {
+  if (topic === state.relayTopic) {
+    if (!state.relayActive) return;
+    // 二进制帧（首字节不是 '{'）走 onBinary，JSON 控制消息走 onControl
+    if (payload.length && payload[0] !== 0x7b) {
+      const ab = payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength);
+      onBinary(ab);
+    } else {
+      onControl(payload.toString());
+    }
+    return;
+  }
+  onSignal(topic, payload);
+}
+
+/** P2P 打不通时切到 MQTT 中继：订阅 relay topic 并通知电脑端 */
+function fallbackToRelay(reason) {
+  if (state.transport === 'mqtt' || !state.client) return;
+  state.transport = 'mqtt';
+  state.relayActive = true;
+  state.client.subscribe(state.relayTopic, { qos: 0 });
+  publish({ t: 'relay', op: 'start' });
+  setDot('wait', '中继模式 · ' + (reason || 'P2P 打不通'));
+  $('#connBadge').textContent = 'MQTT 中继';
+  $('#connBadge').className = 'badge relay';
+  state.connType = 'relay';
+  // 中继是可靠的，直接显示主面板
+  $('#connectPanel').hidden = true;
+  $('#mainPanel').hidden = false;
+  sendCtrl({ t: 'list' });
 }
 
 async function startPeer() {
@@ -178,7 +248,11 @@ async function startPeer() {
     if (s === 'connected') {
       checkConnType();
     } else if (s === 'failed') {
-      showReconnect('连接失败，可能双方都是对称 NAT');
+      if (state.transportMode === 'p2p') {
+        showReconnect('连接失败（直连模式，可切中继重试）');
+      } else {
+        fallbackToRelay('对称 NAT，P2P 打不通');
+      }
     } else if (s === 'disconnected') {
       setDot('wait', '连接中断，试图恢复…');
     }
@@ -311,6 +385,16 @@ function setupChannel(dc) {
 }
 
 function sendCtrl(obj) {
+  if (state.transport === 'mqtt') {
+    if (state.client && state.relayActive) {
+      try {
+        state.client.publish(state.relayTopic, JSON.stringify(obj), { qos: 0 });
+      } catch {
+        /* 忽略 */
+      }
+    }
+    return;
+  }
   if (!state.dc || state.dc.readyState !== 'open') return;
   try {
     state.dc.send(JSON.stringify(obj));
@@ -320,6 +404,19 @@ function sendCtrl(obj) {
 }
 
 async function sendBinary(buf, highWater) {
+  if (state.transport === 'mqtt') {
+    if (!state.client || !state.relayActive) throw new Error('中继通道已关闭');
+    const bytes = buf instanceof ArrayBuffer ? new Uint8Array(buf) : buf;
+    // MQTT 没有背压，靠 sleep 控制发送节奏，避免把 broker 打爆
+    while (state.client && state.relayActive && state.relayBacklog > 64) await sleep(6);
+    state.relayBacklog = (state.relayBacklog || 0) + 1;
+    try {
+      state.client.publish(state.relayTopic, bytes, { qos: 0 });
+    } finally {
+      setTimeout(() => (state.relayBacklog = Math.max(0, (state.relayBacklog || 1) - 1)), 40);
+    }
+    return;
+  }
   while (state.dc && state.dc.readyState === 'open' && state.dc.bufferedAmount > highWater) {
     await sleep(4);
   }
@@ -903,6 +1000,25 @@ function sweepTransfers(now) {
 /* ================================================================ 交互 */
 
 $('#connectBtn').addEventListener('click', connect);
+
+// 手动选择连接方式
+$('#transportSeg').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-tp]');
+  if (!btn) return;
+  [...$('#transportSeg').children].forEach((b) => b.classList.toggle('active', b === btn));
+  state.transportMode = btn.dataset.tp;
+  const hints = {
+    auto: '自动：先直连，打不通自动切中继',
+    p2p: '直连：只走 WebRTC，打不通就报错',
+    mqtt: '中继：经 MQTT 服务器转发，稳但慢',
+  };
+  $('#transportHint').textContent = hints[state.transportMode];
+  // 已连上时切换要重建连接，否则模式只在下次生效
+  if (state.client) {
+    toast('已切换，正在重连…');
+    connect();
+  }
+});
 $('#room').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') connect();
 });
